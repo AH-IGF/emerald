@@ -1,0 +1,74 @@
+# Template for _calc_0_preProcessor_raw.ipynb. Copy it before making edits.
+# Point CONFIG_FILE in the notebook to your copy.
+# Paths are generic Windows examples. Replace them with your own paths before running.
+# Single-quoted paths use ordinary backslashes. Drive fields use one letter, e.g. "E".
+# Use lowercase true/false, quote strings, and put lists in square brackets.
+# Commented settings are optional. Uncomment one to set an explicit value.
+
+[inputs]
+SETTINGS_DRIVE = "H"  # Drive letter for the default campaign settings workbook.
+# CAMPAIGN_SETTINGS_FILE = 'H:\Lidar\Config\campaign_settings.xlsx'  # Optional workbook for campaign and path selection. Omit to use the drive-based default.
+USE_CAMPAIGN_SETTINGS_TABLE = false  # Use the campaign settings workbook to select campaign paths.
+MAX_RANGE_M = 15000  # Maximum processing range in metres.
+ONLY_FLUORESCENCE = false  # Request the notebook's fluorescence-only option.
+RAW_DRIVE = "E"  # Drive letter for raw data in manual campaign mode.
+USE_OLD_SYSTEM = false  # Use the old-system parameter workbook and file handling.
+CAMPAIGN = "Innsbruck_MAR_2026_AeroPan"  # Campaign folder name in manual campaign mode.
+# RAW_DARK_DIRECTORY = 'E:\EMORAL_L0\Example_Campaign\20260310\drk'  # Optional folder containing dark acquisitions for the selected run.
+# DATE_FOLDER = "20260310"  # Optional date subfolder as a quoted YYYYMMDD string.
+SONDE_DIRECTORY = 'E:\Lidar\Radiosondes'  # Folder containing radiosonde profile files.
+RAW_FILE_TOKEN = "nrm"  # File token used to discover normal acquisitions.
+OLD_SYSTEM_PARAMETERS_FILE = 'H:\Lidar\Config\instrument_parameters_old.xlsx'  # Workbook with channel settings for the old lidar system.
+SYSTEM_PARAMETERS_FILE = 'H:\Lidar\Config\instrument_parameters.xlsx'  # Workbook with channel settings for the current lidar system.
+SYSTEM_PARAMETERS_SHEET = "config_2024"  # Worksheet name in the selected parameter workbook.
+TIME_SELECTION_FILE = 'H:\Lidar\Config\campaign_intervals.xlsx'  # Workbook with campaign start and end times.
+TIME_SELECTION_SHEET = "nightTime_log"  # Worksheet containing the time intervals.
+USE_TIME_SELECTION_TABLE = true  # Choose the interval from the workbook when true. Otherwise use START_TIME and END_TIME.
+START_TIME = "2026-03-10 18:30:00"  # Manual start time as a quoted YYYY-MM-DD HH:MM:SS string.
+END_TIME = "2026-03-11 03:00:00"  # Manual end time in the same format as START_TIME.
+BASIC_CHANNEL_IDS = [16, 3, 4, 6, 12]  # Integer channel IDs for the basic channel group.
+FLUORESCENCE_CHANNEL_IDS = [16, 12]  # Integer channel IDs for the fluorescence group.
+UV_CHANNEL_IDS = [0, 1, 2, 3, 9, 10, 11, 12, 15, 16]  # Integer channel IDs for the ultraviolet group.
+VISIBLE_CHANNEL_IDS = [5, 6, 7, 8, 13, 14]  # Integer channel IDs for the visible group.
+IR_CHANNEL_IDS = [4]  # Integer channel IDs for the infrared group.
+ALL_CHANNEL_IDS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]  # Full list of integer channel IDs for this system.
+DAYTIME_CHANNEL_IDS = [0, 1, 2, 3, 4, 5, 6, 7, 8]  # Integer channel IDs for the daytime group.
+# CHANNEL_IDS = [0, 1, 4]  # Optional list of integer channel IDs to process. Omit to use ALL_CHANNEL_IDS.
+
+
+[processing]
+START_PREPROCESSOR = true  # Notebook controller setting for starting preprocessing.
+ENABLE_GLUING = false  # Initial analog and photon-counting gluing switch.
+ENABLE_PREPROCESSING = true  # Enable the notebook preprocessing branch.
+READ_RAW_SIGNAL = false  # Select raw reader values when true.
+APPLY_VERTICAL_SMOOTHING = false  # Smooth the signal along range when true.
+VERTICAL_SMOOTHING_METHOD = "savgol"  # Method name used when range smoothing is enabled, e.g. "savgol".
+NORMALIZE_SIGNAL = false  # Legacy normalization option passed to the processing routine.
+ACQUISITION_TIME_S = 60  # Initial acquisition duration in seconds. Header logic updates it later.
+CALCULATE_SIGNAL_UNCERTAINTY = false  # Calculate and include signal uncertainty when true.
+CONVERT_TO_MHZ = false  # Request photon count-to-rate conversion. Use only for count-valued inputs.
+APPLY_DEAD_TIME_CORRECTION = true  # Apply photon-counting dead-time correction when true.
+STORE_DEAD_TIME_CORRECTED_SIGNAL = true  # Use the corrected photon signal when dead-time correction is enabled.
+DEBUG = false  # Enable additional diagnostic messages.
+MOLECULAR_SOURCE = "model"  # Choose "model" or "sonde" for the molecular reference.
+DIAGNOSTIC_DAY_HOURS = [8.0, 8.1]  # Time-of-day bounds in decimal hours for the diagnostic setting.
+SHOT_COUNT_MODE = "universal"  # Choose "universal" for reference-file shots or "per_file" for per-file shots.
+PROCESSING_DAY_HOURS = [0, 0.1]  # Time-of-day bounds in decimal hours passed to the processing exclusion filter.
+GLUING_METHOD = "Version_1"  # Select the gluing version by name, e.g. "Version_1".
+GLUING_AVERAGE_PROFILES = false  # Average profiles over time before gluing at the initial stage.
+LATER_ENABLE_GLUING = false  # Gluing switch applied at the later notebook stage.
+LATER_GLUING_AVERAGE_PROFILES = false  # Average profiles over time before gluing at the later stage.
+
+[outputs]
+SAVE_OUTPUTS = true  # Enable the notebook's output-saving switch.
+OVERWRITE_EXISTING = true  # Allow existing output files to be replaced.
+RUN_SINGLE_CHANNEL_TEST = false  # Initial switch for the single-channel test.
+INITIAL_QUICKLOOK_ENABLED = false  # Initial switch for quicklook generation.
+OUTPUT_DIRECTORY = 'E:\EMORAL_L1\measurement_data'  # Root folder for processed NetCDF files and logs.
+QUICKLOOK_DIRECTORY = 'E:\Lidar\Quicklooks'  # Root folder for quicklook plots.
+RUN_TEST_STAGE = false  # Enable the later single-channel test stage.
+QUICKLOOK_MAX_RANGE_M = 10000  # Maximum range displayed in the test quicklook, in metres.
+TEST_QUICKLOOK_ENABLED = true  # Generate a quicklook when the test stage runs.
+TEST_CHANNEL_ID = 10  # Integer ID of the channel used for testing.
+NETCDF_COMPRESSION = true  # Enable NetCDF compression for supported numeric variables.
+NETCDF_COMPRESSION_LEVEL = 5  # Compression level from 0 to 9. Higher levels typically write more slowly.
