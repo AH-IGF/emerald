@@ -1,0 +1,10 @@
+include TESTING.md
+include examples/synthetic_signal_uncertainty.py
+include tests/test_signal_uncertainty.py
+include tests/test_optical_uncertainty.py
+include apps/python_environment.bat
+include apps/qck_maker.bat
+include apps/qck_maker.example.toml
+include apps/qck_maker/STREAMLIT_QUICKLOOK.md
+include apps/qck_maker/requirements-streamlit.txt
+include apps/qck_maker/.py/*.py

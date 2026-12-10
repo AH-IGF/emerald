@@ -1,0 +1,155 @@
+# Copy to qck_maker.toml and set local paths before validation.
+# Relative paths start from the apps directory when using emoral-quicklook.
+
+[run]
+
+[run.dataset]
+from_excel = false
+excel_row = 0
+campaign_name = "local"
+normal_data_dir = "../local/raw"
+auto_dark = true
+dark_data_dir = ""
+old_system = false
+
+[run.time]
+enabled = false
+start = "2020-01-01 00:00:00"
+end = "2020-01-01 01:00:00"
+
+[run.channels]
+ids = [4]
+
+[run.altitude]
+maximum_m = 16000.0
+
+[installation]
+quicklook_settings_workbook = ""
+system_settings_workbook = "../local/system-settings.xlsx"
+system_settings_sheet = "Settings"
+raw_data_root = "../local/raw"
+vdr_processed_root = ""
+vdr_calibration_workbook = ""
+quicklook_output_root = "../outputs"
+
+[processing]
+enabled = true
+get_raw = false
+atmospheric_background_correction = true
+range_corrected = true
+convert_to_mhz = false
+correct_acquisition_time = true
+acquisition_time_s = 60
+range_bin_resolution_m = 3.75
+normalize_signal = false
+vertical_smoothing = false
+smoothing_method = "savgol"
+calculate_errors = false
+fft_filter = false
+debug = false
+fill_time_gaps = true
+exclude_daytime_multiday_inelastic = false
+daytime_folder_name = "02"
+compact_daytime_gap_columns = 3
+excluded_decimal_hours = [8.0, 8.0001]
+
+[plot]
+custom_color_range = false
+color_min = 0.0
+color_max = 2500000.0
+auto_scale_altitude_m = [350.0, 1500.0]
+altitude_min_m = 0.0
+altitude_max_m = 10000.0
+colormap = "jet"
+log_scale = false
+save = false
+scale_bin = 121
+figure_size_in = [8.0, 6.0]
+force_color_min_zero = true
+auto_scale_multiplier = 1.5
+fallback_color_min = 10000.0
+fallback_color_max = 1000000.0
+autoscale_profile_figure_size_in = [5.0, 2.0]
+autoscale_profile_log_y = true
+x_tick_multiplier = 2
+
+[ratio_plots]
+ratio_470_387_modes = []
+ratio_408_387_modes = []
+vmax_search_altitude_m = [500.0, 1500.0]
+
+[optional]
+
+[optional.fluorescence]
+enabled = false
+channel_id = 16
+start = "2020-01-01 00:00:00"
+end = "2020-01-01 01:00:00"
+altitude_window_bins = 21
+altitude_min_periods = 11
+time_window_samples = 11
+time_min_periods = 3
+weak_threshold = 300000.0
+strong_threshold = 420000.0
+support_altitude_bins = 5
+support_altitude_min_count = 3
+support_time_samples = 3
+support_time_min_count = 2
+plot_figure_size_in = [8.0, 5.0]
+plot_time_tick_count = 12
+weak_color = "gold"
+strong_color = "red"
+
+[optional.fft_diagnostic]
+enabled = false
+plot_point_range = [100, 3000]
+forced_filters = [[6.0, 0.93, 1], [6.0, 0.5, 1]]
+auto_detect_filters = false
+use_forced_filters = true
+apply_smoothing = true
+smoothing_window_bins = 21
+smooth_full_profile = false
+filter_range_m = [900.0, 5000.0]
+plot_figure_size_in = [8.0, 3.0]
+
+[optional.vdr]
+enabled = false
+calibration_source = "emerald"
+calibration_sheet = "Calibration"
+calibration_selection = 0
+fallback_campaign_sheet = ""
+data_drive = ""
+use_range_corrected_input = false
+apply_ray_fit_coefficient = false
+channel_355_s = 1
+channel_355_p = 3
+channel_532_s = 8
+channel_532_p = 6
+smoothing_window_bins = 21
+nd_filter_355 = 29.325
+nd_filter_532 = 17.762
+ts_355 = 0.985
+tp_355 = 0.0019
+ndf_355 = 0.044
+ts_532 = 0.997
+tp_532 = 0.00025
+ndf_532 = 0.0556
+plot_altitude_max_m = 10000.0
+plot_color_min = 0.01
+plot_355_fallback_max = 20.0
+plot_532_fallback_max = 5.0
+plot_invalid_max_threshold = 100.0
+plot_search_altitude_m = [500.0, 2000.0]
+plot_figure_size_in = [16.0, 4.0]
+plot_colormap = "jet"
+save_plots = false
+plot_time_tick_count = 20
+scc_primary_355_file = ""
+scc_primary_532_file = ""
+scc_new_355_file = ""
+scc_new_532_file = ""
+scc_reference_355_file = ""
+scc_reference_532_file = ""
+diagnostic_figure_size_in = [10.0, 6.0]
+diagnostic_altitude_max_m = 4000.0
+diagnostic_signal_min = 0.001

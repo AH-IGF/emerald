@@ -1,0 +1,11 @@
+streamlit>=1.40
+# Tested binary-compatible scientific stack; upgrade these three together.
+numpy==2.4.6
+pandas
+xarray
+matplotlib
+scipy==1.18.0
+scikit-learn==1.9.0
+netCDF4
+joblib
+openpyxl
