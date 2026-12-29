@@ -1,17 +1,23 @@
 # EMERALD v1.0.0 (draft, unreleased)
 
-EMERALD is a Python toolkit for analyzing lidar observations. This first
-stable release is planned to include the `emoral_processing` package,
-Quicklook Maker, and a synthetic example you can run without instrument files.
+EMERALD is a Python toolkit for analyzing lidar data. This first
+stable release is planned to include the 'Preprocessor', 'WV_FLuo', and 'Optiocal' packages.
+# EMERALD v1.0.0
 
-## Highlights
+First public release of EMERALD.
 
-- Calculate signal uncertainty for temporal averaging and range correction,
-  including cases with gaps or too few observations.
-- Estimate optical uncertainty using supplied errors or bootstrap sampling
-  and convert results to an xarray dataset.
-- Generate quicklooks with a Streamlit app configured for your instrument
-  and local input paths.
+## Main features
+- Lidar signal preprocessing
+- Optical property retrieval
+- Water vapor and fluorescence retrieval
+
+## Requirements
+- Python 3.12 or higher
+- Dependencies listed in pyproject.toml
+
+## Known limitations
+- Primarily developed and tested for EMORAL measurements.
+
 
 ## Try the synthetic example
 
