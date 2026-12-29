@@ -1,0 +1,13 @@
+cff-version: "1.2.0"
+message: "If you use EMERALD in your research, please cite the software and specify the version you used."
+type: software
+title: "EMERALD: Expandable Module for Rapid Analysis of Lidar Data"
+authors:
+  - given-names: Afwan
+    family-names: Hafiz
+repository-code: "https://github.com/aHafiz11/emerald"
+license: GPL-3.0-only
+keywords:
+  - lidar processing
+  - atmospheric remote sensing
+  - uncertainty propagation
