@@ -3,9 +3,9 @@ requires = ["setuptools>=61", "wheel", "setuptools-scm>=8"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "emoral_processing"
+name = "emerald-lidar"
 dynamic = ["version"]
-description = "EMERALD tools for lidar signal processing and optical retrieval"
+description = "EMERALD is Expandable Module for Rapid Analyisis of Lidar Data"
 readme = "README.md"
 requires-python = ">=3.12"
 
