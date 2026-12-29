@@ -16,20 +16,20 @@ import warnings
 import numpy as np
 import pandas as pd
 import xarray as xr
-from emoral_processing._error import BasicErrorPropagation, LidarErrorPropagation
+from scipy.integrate import cumulative_trapezoid
 
 
 INELASTIC_CHANNEL_IDS = tuple(range(9, 17))
-# Compatibility defaults for callers that omit explicit channel settings.
 DEFAULT_CHANNEL_MAP = {
-    "raman_387_analog": 12,
-    "raman_387_photon_counting": 14,
-    "water_vapor_408_analog": 16,
-    "water_vapor_408_photon_counting": 18,
-    "fluorescence_470_analog": 20,
-    "fluorescence_470_photon_counting": 22,
+    "raman_387_analog": 9,
+    "raman_387_photon_counting": 10,
+    "water_vapor_408_analog": 11,
+    "water_vapor_408_photon_counting": 12,
+    "raman_607_analog": 13,
+    "raman_607_photon_counting": 14,
+    "fluorescence_470_analog": 15,
+    "fluorescence_470_photon_counting": 16,
 }
-
 MODES = ("analog", "photon_counting")
 
 
@@ -603,9 +603,6 @@ def preprocess_inelastic_channels(
     """
     from emoral_processing._preprocessor import generate_signal_matrix_v2
 
-    if smooth_vertical and calculate_uncertainty:
-        raise ValueError("Disable reader vertical smoothing when estimating empirical uncertainty.")
-
     required_columns = {"channel_id", "channel_str", "first_bin"}
     missing_columns = required_columns - set(system_parameters.columns)
     if missing_columns:
@@ -627,10 +624,7 @@ def preprocess_inelastic_channels(
             system_file=system_parameters,
             binLimit=int(bin_limit),
             dayHour=list(day_hours),
-            # Uncertainty is estimated after all selected channels have been
-            # assembled.  The legacy reader's sqrt(signal) approximation is
-            # not valid for analog, background-subtracted, or rate data.
-            stat_error=False,
+            stat_error=bool(calculate_uncertainty),
             atm_bkg_correction=bool(atmospheric_background),
             get_raw=False,
             convert_MHz=bool(convert_mhz),
@@ -647,7 +641,10 @@ def preprocess_inelastic_channels(
             preprocessFlag=bool(preprocess),
             debug=bool(debug),
         )
-        signal, altitude, dates, acquisition, times, name, station_height = result
+        if calculate_uncertainty:
+            signal, absolute_u, relative_u, altitude, dates, acquisition, times, name, station_height = result
+        else:
+            signal, altitude, dates, acquisition, times, name, station_height = result
         # The raw reader returns day-first timestamps (for example,
         # ``13/03/2026 00:00:40``).  Recent pandas versions infer one format
         # from the first value for the entire sequence, which can incorrectly
@@ -670,6 +667,20 @@ def preprocess_inelastic_channels(
             attrs={"date": ",".join(map(str, dates)), "station_height_m_asl": float(station_height)},
         ).expand_dims(channel=[channel_id])
         ds = ds.assign_coords(channel_str=("channel", [str(name)]))
+        # Dataset constructor already broadcasts 2-D variables when channel is added.
+        if calculate_uncertainty:
+            ds["lidar_signal_absolute_uncertainty"] = xr.DataArray(
+                absolute_u, dims=("altitude", "time"), coords=signal_da.coords
+            ).expand_dims(channel=[channel_id])
+            ds["lidar_signal_relative_uncertainty"] = xr.DataArray(
+                relative_u, dims=("altitude", "time"), coords=signal_da.coords
+            ).expand_dims(channel=[channel_id])
+            ds["range_corrected_signal_absolute_uncertainty"] = (
+                ds["lidar_signal_absolute_uncertainty"] * ds["altitude"] ** 2
+            )
+            ds["range_corrected_signal_relative_uncertainty"] = ds[
+                "lidar_signal_relative_uncertainty"
+            ].copy()
         datasets.append(ds)
     output = xr.concat(datasets, dim="channel", combine_attrs="drop_conflicts")
     output = output.assign_coords(channel_str=("channel", [str(indexed.loc[i, "channel_str"]) for i in output.channel.values]))
@@ -682,10 +693,6 @@ def preprocess_inelastic_channels(
             "processing_order": "read; detector corrections; background; trigger delay; optional smoothing; range correction",
         }
     )
-    if smooth_vertical:
-        output.attrs["lidar_signal_preprocessed_vertical_smoothing"] = 1
-    if calculate_uncertainty:
-        output = add_lidar_signal_uncertainties(output)
     return output
 
 
@@ -735,10 +742,10 @@ def add_molecular_atmosphere(
         transmission_rows.append(transmission)
     result = dataset.copy()
     coords = {"wavelength": list(wavelengths), "altitude": dataset.altitude}
-    result["molecular_scattering_coefficient"] = xr.DataArray(
+    result["molecular_scattering_coefficients"] = xr.DataArray(
         beta_rows, dims=("wavelength", "altitude"), coords=coords, attrs={"units": "m-1 sr-1"}
     )
-    result["molecular_extinction_coefficient"] = xr.DataArray(
+    result["molecular_extinction_coefficients"] = xr.DataArray(
         alpha_rows, dims=("wavelength", "altitude"), coords=coords, attrs={"units": "m-1"}
     )
     result["molecular_transmission"] = xr.DataArray(
@@ -771,43 +778,18 @@ def _signal(dataset, channel_id, smoothing_bins):
     return da
 
 
-def _ensure_retrieval_uncertainty(dataset, noise_window_profiles):
-    if (
-        "lidar_signal" in dataset
-        and "lidar_signal_absolute_uncertainty" not in dataset
-        and int(dataset.attrs.get("lidar_signal_temporal_smoothing_profiles", 1)) == 1
-        and int(dataset.lidar_signal.attrs.get("temporal_smoothing_profiles", 1)) == 1
-        and not dataset.attrs.get("lidar_signal_preprocessed_vertical_smoothing")
-    ):
-        return add_lidar_signal_uncertainties(dataset, noise_window_profiles=noise_window_profiles)
-    return dataset
+def _signal_uncertainty(dataset, channel_id, signal, noise_window_profiles):
+    variable = "lidar_signal_absolute_uncertainty"
+    if variable in dataset:
+        return dataset[variable].sel(channel=channel_id).transpose("altitude", "time")
+    if signal.sizes.get("time", 0) < 2:
+        warnings.warn("Only one profile is available; signal uncertainty is NaN.", RuntimeWarning, stacklevel=2)
+        return xr.full_like(signal, np.nan)
+    window = max(2, int(noise_window_profiles))
+    return signal.rolling(time=window, center=True, min_periods=2).std(ddof=1)
 
 
-def _retrieval_signal(dataset, channel_id, smoothing_bins):
-    variable = "lidar_signal" if "lidar_signal" in dataset else "range_corrected_signal"
-    signal = _signal(dataset, channel_id, 1)
-    uncertainty_name = f"{variable}_absolute_uncertainty"
-    sigma = (
-        dataset[uncertainty_name].sel(channel=channel_id).transpose(*signal.dims)
-        if uncertainty_name in dataset else xr.full_like(signal, np.nan, dtype=float)
-    )
-    window = max(1, int(smoothing_bins or 1))
-    minimum = max(1, window // 2)
-    mean, sigma, count, valid_count = _rolling_mean_with_uncertainty(
-        signal, sigma, "altitude", window, minimum
-    )
-    insufficient = count < minimum
-    if "uncertainty_insufficient_profiles_flag" in dataset:
-        short = dataset.uncertainty_insufficient_profiles_flag.sel(channel=channel_id)
-        insufficient = insufficient | (
-            ((short == 1) & np.isfinite(signal)).rolling(altitude=window, center=True)
-            .construct("window_sample").fillna(False).any("window_sample")
-        )
-    return mean, sigma, insufficient, count != valid_count
-
-
-def _ratio_qa(numerator, denominator, numerator_u, denominator_u, minimum_snr,
-              insufficient=False, incomplete=False):
+def _ratio_qa(numerator, denominator, numerator_u, denominator_u, minimum_snr):
     qa = xr.zeros_like(numerator, dtype=np.uint16)
     qa = qa | xr.where(~np.isfinite(numerator) | ~np.isfinite(denominator), 1, 0).astype(np.uint16)
     qa = qa | xr.where(numerator <= 0, 2, 0).astype(np.uint16)
@@ -815,47 +797,16 @@ def _ratio_qa(numerator, denominator, numerator_u, denominator_u, minimum_snr,
     snr_num = np.abs(numerator) / numerator_u.where(numerator_u > 0)
     snr_den = np.abs(denominator) / denominator_u.where(denominator_u > 0)
     qa = qa | xr.where((snr_num < minimum_snr) | (snr_den < minimum_snr), 8, 0).astype(np.uint16)
-    missing = incomplete | (
-        np.isfinite(numerator) & (~np.isfinite(numerator_u) | (numerator_u < 0))
-    ) | (np.isfinite(denominator) & (~np.isfinite(denominator_u) | (denominator_u < 0)))
-    qa = qa | xr.where(missing, 32, 0).astype(np.uint16)
-    qa = qa | xr.where(insufficient, 64, 0).astype(np.uint16)
-    return qa, qa == 0
+    valid = (qa == 0) & np.isfinite(numerator_u) & np.isfinite(denominator_u)
+    return qa, valid
 
 
-def _ratio_random_relative(num, den, num_u, den_u, valid):
-    def propagate(a, ua, b, ub):
-        return BasicErrorPropagation.multiply_divide(
-            a, ua, b, ub, operation="divide"
-        ).relative_uncertainty
-
-    return xr.apply_ufunc(
-        propagate, num.where(valid), num_u.where(valid), den.where(valid), den_u.where(valid),
-        dask="parallelized", output_dtypes=[float],
-    )
-
-
-def prepare_inelastic_retrieval_signals(dataset, channel_ids, smoothing_bins=21, noise_window_profiles=5):
-    """Prepare one vertical mean and propagated 1σ per channel for reuse."""
-    dataset = _ensure_retrieval_uncertainty(dataset, noise_window_profiles)
-    return {
-        channel_id: _retrieval_signal(dataset, channel_id, smoothing_bins)
-        for channel_id in dict.fromkeys(channel_ids)
-    }
-
-
-def calculate_fluorescence_backscatter(dataset: xr.Dataset, config=FluorescenceConfig(), *, prepared_signals=None) -> xr.Dataset:
+def calculate_fluorescence_backscatter(dataset: xr.Dataset, config=FluorescenceConfig()) -> xr.Dataset:
     """Calculate fluorescence backscatter and its random/systematic uncertainty."""
     required = {"molecular_number_density", "molecular_transmission"}
     missing = required - set(dataset.variables)
     if missing:
         raise ValueError(f"Fluorescence retrieval is missing variables: {sorted(missing)}")
-    if prepared_signals is None:
-        prepared_signals = prepare_inelastic_retrieval_signals(
-            dataset, (config.channel_map[f"{role}_{mode}"] for mode in MODES
-                      for role in ("fluorescence_470", "raman_387")),
-            config.smoothing_bins, config.noise_window_profiles,
-        )
     outputs = []
     random_rows, systematic_rows, combined_rows, qa_rows = [], [], [], []
     n2 = dataset["molecular_number_density"]
@@ -866,10 +817,11 @@ def calculate_fluorescence_backscatter(dataset: xr.Dataset, config=FluorescenceC
     if bool(((transmission_ratio <= 0) | ~np.isfinite(transmission_ratio)).any()):
         raise ValueError("387/470-nm molecular transmission ratio must be finite and positive.")
     for mode in MODES:
-        fluorescence, fluorescence_u, f_short, f_missing = prepared_signals[config.channel_map[f"fluorescence_470_{mode}"]]
-        raman, raman_u, r_short, r_missing = prepared_signals[config.channel_map[f"raman_387_{mode}"]]
-        qa, valid = _ratio_qa(fluorescence, raman, fluorescence_u, raman_u, config.minimum_snr,
-                              f_short | r_short, f_missing | r_missing)
+        fluorescence = _signal(dataset, config.channel_map[f"fluorescence_470_{mode}"], config.smoothing_bins)
+        raman = _signal(dataset, config.channel_map[f"raman_387_{mode}"], config.smoothing_bins)
+        fluorescence_u = _signal_uncertainty(dataset, config.channel_map[f"fluorescence_470_{mode}"], fluorescence, config.noise_window_profiles)
+        raman_u = _signal_uncertainty(dataset, config.channel_map[f"raman_387_{mode}"], raman, config.noise_window_profiles)
+        qa, valid = _ratio_qa(fluorescence, raman, fluorescence_u, raman_u, config.minimum_snr)
         beta = (
             fluorescence / raman
             * n2
@@ -877,7 +829,7 @@ def calculate_fluorescence_backscatter(dataset: xr.Dataset, config=FluorescenceC
             * transmission_ratio
             * config.system_factor[mode]
         ).where(valid)
-        random_relative = _ratio_random_relative(fluorescence, raman, fluorescence_u, raman_u, valid)
+        random_relative = np.sqrt((fluorescence_u / fluorescence) ** 2 + (raman_u / raman) ** 2).where(valid)
         systematic_relative = np.sqrt(
             config.system_factor_relative_uncertainty[mode] ** 2
             + config.cross_section_relative_uncertainty**2
@@ -903,7 +855,7 @@ def calculate_fluorescence_backscatter(dataset: xr.Dataset, config=FluorescenceC
     for name in result.data_vars:
         result[name].attrs["units"] = "1" if name.endswith("quality_flag") else "m-1 sr-1"
     result["fluorescence_backscatter_quality_flag"].attrs.update(
-        {"flag_masks": "1,2,4,8,32,64", "flag_meanings": "nonfinite_input nonpositive_fluorescence nonpositive_raman low_snr missing_uncertainty insufficient_samples"}
+        {"flag_masks": "1,2,4,8", "flag_meanings": "nonfinite_input nonpositive_fluorescence nonpositive_raman low_snr"}
     )
     result.attrs["fluorescence_equation"] = "beta_F=(P_F/P_R)*N_N2*sigma_R*(T_R/T_F)*(C_R/C_F)"
     return result
@@ -915,7 +867,6 @@ def derive_wvmr_calibration(
     altitude_region,
     time_region=None,
     config=WVMRConfig(),
-    prepared_signals=None,
 ) -> tuple[dict[str, float], dict[str, float]]:
     """Derive through-origin WVMR calibration constants from ``sonde_MR``."""
     if "sonde_MR" not in dataset:
@@ -923,20 +874,46 @@ def derive_wvmr_calibration(
     lower, upper = map(float, altitude_region)
     if lower >= upper:
         raise ValueError("altitude_region must contain increasing bounds.")
-    transmission_ratio = dataset.molecular_transmission.sel(wavelength=387) / dataset.molecular_transmission.sel(wavelength=408)
+    # transmission_ratio = dataset.molecular_transmission.sel(wavelength=387) / dataset.molecular_transmission.sel(wavelength=408) # safe for documentation
+    # calculation of WVMR
     constants, relative_uncertainties = {}, {}
     reference = dataset.sonde_MR.sel(altitude=slice(lower, upper))
     for mode in MODES:
-        water_id = config.channel_map[f"water_vapor_408_{mode}"]
-        nitrogen_id = config.channel_map[f"raman_387_{mode}"]
-        if prepared_signals is None:
-            water = _signal(dataset, water_id, config.smoothing_bins)
-            nitrogen = _signal(dataset, nitrogen_id, config.smoothing_bins)
-        else:
-            water = prepared_signals[water_id][0]
-            nitrogen = prepared_signals[nitrogen_id][0]
-        ratio = water / nitrogen
-        ratio = (ratio * transmission_ratio).sel(altitude=slice(lower, upper))
+        nitrogen_density = dataset["molecular_number_density"]       
+        log_387 = np.log(nitrogen_density/(_signal(dataset, config.channel_map[f"raman_387_{mode}"], config.smoothing_bins)*(dataset["altitude"]  **2)))
+        log_408 = np.log(nitrogen_density/(_signal(dataset, config.channel_map[f"water_vapor_408_{mode}"], config.smoothing_bins)*(dataset["altitude"]  **2)))
+    
+        dlog_387 = log_387.differentiate("altitude")
+        dlog_408 = log_408.differentiate("altitude")
+    
+        alpha_part_387 = (dlog_387 - dataset["molecular_extinction_coefficients"].sel(wavelength=355) - dataset["molecular_extinction_coefficients"].sel(wavelength=387)) / (1+(387/355))
+        alpha_part_408 = (dlog_408 - dataset["molecular_extinction_coefficients"].sel(wavelength=355) - dataset["molecular_extinction_coefficients"].sel(wavelength=408)) / (1+(408/355))
+    
+        alpha_tot_408 = alpha_part_408 + dataset["molecular_extinction_coefficients"].sel(wavelength=408)
+        alpha_tot_387 = alpha_part_387 + dataset["molecular_extinction_coefficients"].sel(wavelength=387)
+        
+        transmission_387 = xr.apply_ufunc(
+                            cumulative_trapezoid,
+                            alpha_tot_387,
+                            input_core_dims=[["altitude"]],
+                            output_core_dims=[["altitude"]],
+                            kwargs={"x": dataset["altitude"].values, "initial": 0},
+                            vectorize=True,
+                        )
+        transmission_408 = xr.apply_ufunc(
+                                    cumulative_trapezoid,
+                                    alpha_tot_408,
+                                    input_core_dims=[["altitude"]],
+                                    output_core_dims=[["altitude"]],
+                                    kwargs={"x": dataset["altitude"].values, "initial": 0},
+                                    vectorize=True,
+                                )
+        transmission_ratio = transmission_387 / transmission_408
+        #
+        ratio = _signal(dataset, config.channel_map[f"water_vapor_408_{mode}"], config.smoothing_bins) / _signal(
+            dataset, config.channel_map[f"raman_387_{mode}"], config.smoothing_bins
+        )
+        ratio = (ratio * transmission_ratio).sel(altitude=slice(lower, upper))  # the main equation for wvmr
         if time_region is not None:
             ratio = ratio.sel(time=slice(*time_region))
         ratio = ratio.mean("time")
@@ -953,7 +930,7 @@ def derive_wvmr_calibration(
     return constants, relative_uncertainties
 
 
-def calculate_water_vapor_mixing_ratio(dataset: xr.Dataset, config: WVMRConfig, *, prepared_signals=None) -> xr.Dataset:
+def calculate_water_vapor_mixing_ratio(dataset: xr.Dataset, config: WVMRConfig) -> xr.Dataset:
     """Calculate WVMR or an explicitly flagged uncalibrated Raman ratio.
 
     If calibration constants are absent, the returned quantity uses unit factors,
@@ -961,12 +938,6 @@ def calculate_water_vapor_mixing_ratio(dataset: xr.Dataset, config: WVMRConfig, 
     bit 16. It must not be interpreted as an absolute mixing ratio in g kg-1.
     """
     calibrated = config.calibration_constant is not None
-    if prepared_signals is None:
-        prepared_signals = prepare_inelastic_retrieval_signals(
-            dataset, (config.channel_map[f"{role}_{mode}"] for mode in MODES
-                      for role in ("water_vapor_408", "raman_387")),
-            config.smoothing_bins, config.noise_window_profiles,
-        )
     calibration_constants = config.calibration_constant or {
         "analog": 1.0,
         "photon_counting": 1.0,
@@ -976,12 +947,13 @@ def calculate_water_vapor_mixing_ratio(dataset: xr.Dataset, config: WVMRConfig, 
         raise ValueError("387/408-nm molecular transmission ratio must be finite and positive.")
     outputs, random_rows, systematic_rows, combined_rows, qa_rows = [], [], [], [], []
     for mode in MODES:
-        water, water_u, w_short, w_missing = prepared_signals[config.channel_map[f"water_vapor_408_{mode}"]]
-        nitrogen, nitrogen_u, n_short, n_missing = prepared_signals[config.channel_map[f"raman_387_{mode}"]]
-        qa, valid = _ratio_qa(water, nitrogen, water_u, nitrogen_u, config.minimum_snr,
-                              w_short | n_short, w_missing | n_missing)
+        water = _signal(dataset, config.channel_map[f"water_vapor_408_{mode}"], config.smoothing_bins)
+        nitrogen = _signal(dataset, config.channel_map[f"raman_387_{mode}"], config.smoothing_bins)
+        water_u = _signal_uncertainty(dataset, config.channel_map[f"water_vapor_408_{mode}"], water, config.noise_window_profiles)
+        nitrogen_u = _signal_uncertainty(dataset, config.channel_map[f"raman_387_{mode}"], nitrogen, config.noise_window_profiles)
+        qa, valid = _ratio_qa(water, nitrogen, water_u, nitrogen_u, config.minimum_snr)
         wvmr = (calibration_constants[mode] * water / nitrogen * transmission_ratio).where(valid)
-        random_relative = _ratio_random_relative(water, nitrogen, water_u, nitrogen_u, valid)
+        random_relative = np.sqrt((water_u / water) ** 2 + (nitrogen_u / nitrogen) ** 2).where(valid)
         calibration_relative_uncertainty = (
             config.calibration_relative_uncertainty[mode] if calibrated else 0.0
         )
@@ -1012,8 +984,8 @@ def calculate_water_vapor_mixing_ratio(dataset: xr.Dataset, config: WVMRConfig, 
         result[name].attrs["units"] = "1" if name.endswith("quality_flag") else product_units
     result["water_vapor_mixing_ratio_quality_flag"].attrs.update(
         {
-            "flag_masks": "1,2,4,8,16,32,64",
-            "flag_meanings": "nonfinite_input nonpositive_water_vapor nonpositive_nitrogen low_snr uncalibrated missing_uncertainty insufficient_samples",
+            "flag_masks": "1,2,4,8,16",
+            "flag_meanings": "nonfinite_input nonpositive_water_vapor nonpositive_nitrogen low_snr uncalibrated",
         }
     )
     result.attrs["wvmr_equation"] = "w=K*(P_408/P_387)*(T_387/T_408)"
@@ -1031,17 +1003,10 @@ def calculate_water_vapor_mixing_ratio(dataset: xr.Dataset, config: WVMRConfig, 
 
 
 def assemble_l1b(l1a: xr.Dataset, fluorescence: xr.Dataset, wvmr: xr.Dataset) -> xr.Dataset:
-    """Merge retrieval products with signal, uncertainty, and atmosphere fields."""
-    l1a_names = [
+    """Merge retrieval products with compact provenance and no raw signal arrays."""
+    atmosphere_names = [
         name
         for name in (
-            "lidar_signal",
-            "lidar_signal_absolute_uncertainty",
-            "lidar_signal_relative_uncertainty",
-            "range_corrected_signal",
-            "range_corrected_signal_absolute_uncertainty",
-            "range_corrected_signal_relative_uncertainty",
-            "acquisition_time",
             "molecular_number_density",
             "molecular_transmission",
             "temperature",
@@ -1049,7 +1014,7 @@ def assemble_l1b(l1a: xr.Dataset, fluorescence: xr.Dataset, wvmr: xr.Dataset) ->
         )
         if name in l1a
     ]
-    result = xr.merge([l1a[l1a_names], fluorescence, wvmr], compat="no_conflicts")
+    result = xr.merge([l1a[atmosphere_names], fluorescence, wvmr], compat="no_conflicts")
     result.attrs.update(l1a.attrs)
     result.attrs.update(
         {

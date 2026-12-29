@@ -74,6 +74,158 @@ class UncertaintyTests(unittest.TestCase):
             options=OpticalUncertaintyOptions(n_resamples=4),excluded_products=['particle_depolarization_ratio'])
         self.assertTrue(np.isnan(out[532]['particle_lidar_ratio_uncertainty_sr']).all())
         self.assertNotIn('particle_depolarization_uncertainty',out[532])
+    def test_split_blocks_and_jitter(self):
+        time = np.arange(32)*30
+        time[4] += 1
+        time[16:] += 90
+        ds = data().assign_coords(time=time.astype('datetime64[s]'), index=('time', np.arange(32)))
+        opts = OpticalUncertaintyOptions(n_resamples=12, block_length=4,
+            irregular_time_policy='split', time_spacing_tolerance=.05)
+        def check(trial):
+            blocks = trial['index'].values.reshape(-1, 4)
+            self.assertTrue(np.all(np.diff(time[blocks], axis=1) <= 31))
+            return retrieve(trial)
+        result = estimate_optical_uncertainty(ds, retrieve(ds), check, options=opts)
+        info = result[532]['uncertainty_provenance']
+        self.assertEqual((info['time_segments'], info['large_gaps'], info['status']), (2, 1, 'estimated'))
+        fragmented = ds.assign_coords(time=np.arange(32) + 5*(np.arange(32)//3))
+        with self.assertWarnsRegex(UserWarning, 'Bootstrap skipped'):
+            result = estimate_optical_uncertainty(fragmented, retrieve(ds), check, options=opts)
+        self.assertEqual(result[532]['uncertainty_provenance']['status'], 'unavailable')
+        np.testing.assert_array_equal(result[532]['particle_lidar_ratio_sr'], retrieve(ds)[532]['particle_lidar_ratio_sr'])
+
+    def test_parallel_reproducibility_and_progress(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        for supplied in (True, False):
+            ds = data(errors=supplied)
+            options = OpticalUncertaintyOptions(n_resamples=8)
+            kwargs = dict(signal_channels=[3, 1])
+            expected = estimate_optical_uncertainty(ds, retrieve(ds), retrieve,
+                                                    options=options, **kwargs)[532]
+            messages = StringIO()
+            with redirect_stdout(messages):
+                actual = estimate_optical_uncertainty(ds, retrieve(ds), retrieve,
+                    options=replace(options, optimized=True, parallel=True,
+                                    n_jobs=3, show_progress=True), **kwargs)[532]
+            self.assertIn('[8/8] 100%', messages.getvalue())
+            for key, value in expected.items():
+                if isinstance(value, np.ndarray):
+                    np.testing.assert_array_equal(value, actual[key])
+
+    def test_batched_adaptive_fits(self):
+        from emoral_processing.optical_retrieval import adaptive_log_derivative
+        rng = np.random.default_rng(42)
+        for z in (np.arange(350)*7.5, np.cumsum(rng.uniform(3., 10., 350))):
+            y = np.exp(-z*.0002) + rng.normal(0., .01, z.size)
+            y[42:60] = np.nan
+            error = rng.uniform(.01, .1, z.size)
+            error[100:120] = 0.
+            for sigma in (None, error):
+                args = dict(relative_uncertainty=sigma, valid_mask=z > 100.,
+                            minimum_window_profile_m=np.linspace(300., 800., z.size))
+                expected = adaptive_log_derivative(z, y, **args)
+                actual = adaptive_log_derivative(z, y, optimized=True, **args)
+                np.testing.assert_array_equal(expected[2], actual[2])
+                np.testing.assert_allclose(expected[:2], actual[:2], rtol=1e-12, atol=1e-16)
+
+    def test_cached_mapping_keeps_dynamic_molecular_profiles(self):
+        from emoral_processing.optical_dataset import plan_uncertainty_inputs, map_selected_wavelengths
+        ds = data().assign(beta=(('time', 'altitude'), np.arange(160.).reshape(32, 5)))
+        ds['unused'] = ds.range_corrected_signal
+        mapping = dict(altitude_m=dict(variable='altitude'),
+                       elastic_parallel_rcs=dict(variable='range_corrected_signal', reduce={'time': 'mean'}),
+                       beta_molecular_elastic=dict(variable='beta', reduce={'time': 'mean'}),
+                       overlap_complete=dict(default=True), cloud_mask=dict(default=False))
+        channels = {1064: dict(elastic_parallel_rcs={'channel': 3})}
+        molecular = {1064: {}}
+        inputs, compiled, dynamic = plan_uncertainty_inputs(
+            ds, ds, [1064], mapping, channels, molecular, OpticalUncertaintyOptions(),
+            signal='range_corrected_signal', channels=[3], volume=None, altitude_dimension='altitude',
+            time_dimension='time', channel_dimension='channel')
+        self.assertNotIn('unused', inputs)
+        self.assertIn('beta', dynamic)
+        self.assertEqual(inputs.sizes['channel'], 1)
+        def run(x, plan):
+            return map_selected_wavelengths(x.isel(time=slice(5, 10)), [1064], {1064: None},
+                mapping, channels, molecular, altitude_dimension='altitude', compiled=plan)[1064]
+        expected, actual = run(ds, None), run(inputs, compiled)
+        for key in expected:
+            np.testing.assert_array_equal(expected[key], actual[key])
+
+    def test_short_tail_retained(self):
+        ds = data(33).assign_coords(time=np.r_[np.arange(32), 90])
+        opt = OpticalUncertaintyOptions(block_length=4, irregular_time_policy='split', n_resamples=8)
+        with self.assertWarnsRegex(UserWarning, 'held fixed'):
+            out = estimate_optical_uncertainty(ds, retrieve(ds), retrieve, options=opt)
+        info = out[532]['uncertainty_provenance']
+        self.assertEqual((info['fixed_profiles'], info['status']), (1, 'estimated'))
+
+    def test_supplied_volume_and_partial_lpdr(self):
+        ds = data(errors=True)
+        ds['v'] = ('altitude', np.full(5, .04))
+        def trial(x):
+            p = retrieve(x)
+            p[532]['volume_depolarization_ratio'] = x.v.values
+            p[532]['particle_depolarization_ratio'] += x.v.values
+            return p
+        for supplied in (False, True):
+            if supplied:
+                ds['volume_depolarization_uncertainty'] = ('altitude', np.full(5, .002))
+            p = estimate_optical_uncertainty(ds, trial(ds), trial, volume_variable='v',
+                options=OpticalUncertaintyOptions(n_resamples=8))[532]
+            self.assertEqual('volume_depolarization_uncertainty' in p, supplied)
+            self.assertTrue(np.all(p['particle_depolarization_uncertainty'] > 0))
+            self.assertEqual('backscatter only' in p['particle_depolarization_uncertainty_source'], not supplied)
+
+    def test_ground_peak_and_downstream_sensitivity(self):
+        from types import SimpleNamespace
+        from emoral_processing.optical_retrieval import retrieve_selected_wavelengths
+        from emoral_processing.optical_uncertainty import finish_optical_uncertainty, ERROR_FIELDS
+        z = np.arange(100)*50.
+        ones = np.ones_like(z)
+        cfg = SimpleNamespace(
+            minimum_snr=1, elastic_wavelength_nm=355, raman_wavelength_nm=387,
+            angstrom_exponent=1, derivative_window_m=400, maximum_derivative_window_m=600,
+            target_relative_uncertainty=.5, reference_search_min_m=3100,
+            reference_search_max_m=4400, reference_window_m=500, extrapolat_alpha_ground=True,
+            alpha_ground_altitude_m=0., alpha_ground_search_max_m=1000.,
+            propagate_alpha_ground_uncertainty=True, alpha_ground_relative_uncertainty=.3)
+        raman = np.exp(-np.cumsum(3e-5 + 2e-4*np.exp(-((z-550)/200)**2))*50)
+        inputs = dict(altitude_m=z, elastic_rcs=raman*(5-z/1400), raman_rcs=raman,
+                      raman_uncertainty=None, reference_number_density=ones,
+                      beta_molecular_elastic=ones*1e-6, alpha_molecular_elastic=ones*1e-5,
+                      alpha_molecular_raman=ones*1e-5, overlap_complete=ones,
+                      cloud_mask=ones*0, volume_depolarization=ones*.035)
+        def run(shift):
+            return retrieve_selected_wavelengths({355: inputs}, {355: cfg},
+                {355: dict(filter_center_nm=354.78, filter_fwhm_nm=.57)}, ground_shift=shift)
+        p = finish_optical_uncertainty(run(0.), run)[355]
+        a = p['particle_extinction_m-1']
+        sigma = p['particle_extinction_uncertainty_m-1_extrapolation']
+        self.assertAlmostEqual(sigma[0]/a[0], .3)
+        self.assertTrue(np.all(sigma[~p['particle_extinction_ground_extrapolated']] == 0))
+        for field in ('particle_backscatter_m-1_sr-1', 'particle_depolarization_ratio',
+                      'particle_lidar_ratio_sr'):
+            self.assertGreater(p[ERROR_FIELDS[field]+'_extrapolation'][0], 0.)
+        cfg.propagate_alpha_ground_uncertainty = False
+        baseline = run(0.)[355]
+        np.testing.assert_equal(baseline['particle_extinction_m-1'], a)
+        self.assertNotIn('particle_extinction_uncertainty_m-1_extrapolation', baseline)
+
+    def test_ground_components(self):
+        from emoral_processing.optical_uncertainty import finish_optical_uncertainty
+        p = retrieve(data())
+        key = 'particle_extinction_uncertainty_m-1'
+        p[532].update({'particle_extinction_m-1': np.ones(5), key: np.full(5, 3.),
+                       key+'_extrapolation': np.full(5, 4.)})
+        def shifted(sign):
+            return {532: {k: v + sign for k, v in p[532].items()}}
+        result = finish_optical_uncertainty(p, shifted)
+        np.testing.assert_allclose(result[532][key], 5.)
+        np.testing.assert_allclose(result[532]['particle_depolarization_uncertainty_extrapolation'], 1.)
+        self.assertIn('particle_extinction_uncertainty_m_1_statistical', optical_products_to_dataset(result))
+
     def test_irregular_time_rejected_and_repeatable(self):
         ds=data();ds=ds.assign_coords(time=np.r_[np.arange(31),35])
         with self.assertRaises(ValueError):estimate_optical_uncertainty(ds,retrieve(ds),retrieve)

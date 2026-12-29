@@ -91,6 +91,8 @@ def _get_dataset_field(dataset, variable_name, map_key):
     raise KeyError(f"DATASET_MAP['{map_key}']: variable '{variable_name}' was not found")
 
 def _apply_map_entry(dataset, map_key, specification, altitude_size=None, *, altitude_dimension: str):
+    if '_cached_profile' in specification:
+        return specification['_cached_profile']
     variable_name = specification.get('variable')
     if variable_name is None:
         if 'default' not in specification:
@@ -99,6 +101,8 @@ def _apply_map_entry(dataset, map_key, specification, altitude_size=None, *, alt
             raise ValueError(f"DATASET_MAP['{map_key}'] needs altitude_size for its default")
         return np.full(altitude_size, specification['default'])
     data = _get_dataset_field(dataset, variable_name, map_key)
+    if specification.get('_positions'):
+        data = data.isel(specification['_positions'])
     for coordinate, value in specification.get('select', {}).items():
         if value is None:
             raise ValueError(f"DATASET_MAP['{map_key}']['select']['{coordinate}'] is still None")
@@ -157,7 +161,7 @@ def map_dataset_to_retrieval_inputs(dataset, dataset_map, elastic_cross_correcti
     mapped['cloud_mask'] = mapped['cloud_mask'].astype(bool)
     return mapped
 
-def map_selected_wavelengths(dataset, wavelengths, configs, dataset_mapping, channel_mapping, molecular_mapping, *, channel_coordinate='channel', cross_correction_factor=1.0, altitude_dimension: str):
+def map_selected_wavelengths(dataset, wavelengths, configs, dataset_mapping, channel_mapping, molecular_mapping, *, channel_coordinate='channel', cross_correction_factor=1.0, altitude_dimension: str, compiled=None):
     """Map wavelengths with a shared scalar or wavelength-keyed cross factor.
 
     Total elastic RCS = parallel + factor[wavelength] * cross. A missing
@@ -170,7 +174,7 @@ def map_selected_wavelengths(dataset, wavelengths, configs, dataset_mapping, cha
         raise ValueError('Supported wavelength selections are 355, 532 and/or 1064')
     mapped = {}
     for wavelength in selected:
-        specification = build_dataset_mapping(wavelength, dataset_mapping, channel_mapping, molecular_mapping, channel_coordinate)
+        specification = (compiled[wavelength] if compiled is not None else build_dataset_mapping(wavelength, dataset_mapping, channel_mapping, molecular_mapping, channel_coordinate))
         if wavelength == 1064:
             z = validate_altitude(_apply_map_entry(
                 dataset, 'altitude_m', specification['altitude_m'], altitude_dimension=altitude_dimension))
@@ -184,7 +188,7 @@ def map_selected_wavelengths(dataset, wavelengths, configs, dataset_mapping, cha
         mapped[wavelength] = map_dataset_to_retrieval_inputs(dataset, specification, factor, altitude_dimension=altitude_dimension)
     return mapped
 
-def prepare_volume_products(dataset, mapped_inputs_by_wavelength, *, enabled, routing, records=(), track=None, time_coordinate='time', dataset_mapping, channel_mapping, molecular_mapping, channel_coordinate='channel', altitude_dimension: str, calibration=None):
+def prepare_volume_products(dataset, mapped_inputs_by_wavelength, *, enabled, routing, records=(), track=None, time_coordinate='time', dataset_mapping, channel_mapping, molecular_mapping, channel_coordinate='channel', altitude_dimension: str, calibration=None, compiled=None):
     """Resolve mapped/calibrated VLDR without changing the optical inputs.
 
     A calibration must cover the whole selected dataset before its time mean.
@@ -206,10 +210,10 @@ def prepare_volume_products(dataset, mapped_inputs_by_wavelength, *, enabled, ro
                 times = np.asarray(dataset[time_coordinate].values)
                 if times.ndim == 1 and times.size and np.issubdtype(times.dtype, np.datetime64) and (not np.any(np.isnat(times))):
                     start, end = (times.min(), times.max())
-            specification = build_dataset_mapping(wavelength, dataset_mapping, channel_mapping, molecular_mapping, channel_coordinate)
+            specification = (compiled[wavelength] if compiled is not None else build_dataset_mapping(wavelength, dataset_mapping, channel_mapping, molecular_mapping, channel_coordinate))
             signals = {}
             for key in ('elastic_parallel_rcs', 'elastic_cross_rcs'):
-                label = specification[key]['select'][channel_coordinate]
+                label = channel_mapping[wavelength][key]['channel'] if compiled is not None else specification[key]['select'][channel_coordinate]
                 signals[label] = _apply_map_entry(dataset, key, specification[key], altitude_dimension=altitude_dimension)
         if calibration is not None:
             volume, status = resolve_manual_volume_depolarization(
@@ -222,3 +226,60 @@ def prepare_volume_products(dataset, mapped_inputs_by_wavelength, *, enabled, ro
         prepared[wavelength] = dict(inputs, volume_depolarization=volume)
         statuses[wavelength] = status
     return (prepared, statuses)
+
+def plan_uncertainty_inputs(raw, processed, wavelengths, dataset_mapping, channel_mapping,
+                            molecular_mapping, options, *, signal, channels, volume,
+                            altitude_dimension, time_dimension, channel_dimension):
+    """Compile mappings once per run and materialize only inputs needed by trials.
+
+    Static profiles come from the already rolled nominal dataset. Bootstrap
+    time-dependent fields always follow the resampled profiles, including
+    atmospheric properties. Never interpolate, rescale or cache trial values.
+    """
+    supplied = options.mode == 'supplied' or (
+        options.mode == 'auto' and options.relative_error_variable in raw)
+    dynamic = {signal}
+    if volume is not None:
+        dynamic.add(volume)
+    compiled = {}
+    for w in wavelengths:
+        spec = build_dataset_mapping(w, dataset_mapping, channel_mapping,
+                                     molecular_mapping, channel_dimension)
+        keys = (('altitude_m', 'elastic_parallel_rcs', 'beta_molecular_elastic',
+                 'overlap_complete', 'cloud_mask') if w == 1064
+                else (*REQUIRED_MAP_KEYS, 'volume_depolarization'))
+        compiled[w] = {key: spec[key] for key in keys if key in spec}
+        for entry in compiled[w].values():
+            name = entry.get('variable')
+            if name and not supplied and time_dimension in raw[name].dims:
+                dynamic.add(name)
+    needed = set(dynamic)
+    if supplied:
+        needed.update((options.relative_error_variable, options.absolute_error_variable))
+    if volume and options.volume_error_variable:
+        needed.add(options.volume_error_variable)
+    subset = raw[[k for k in raw.data_vars if k in needed]]
+    # Restrict the channel dimension only when every consumer is selected.
+    selectors = [entry.get('select', {}).get(channel_dimension)
+                 for spec in compiled.values() for entry in spec.values()
+                 if entry.get('variable') in dynamic and
+                 channel_dimension in raw[entry['variable']].dims]
+    if selectors and all(label in channels for label in selectors):
+        subset = subset.sel({channel_dimension: list(channels)})
+    for spec in compiled.values():
+        for key, entry in spec.items():
+            name = entry.get('variable')
+            if name is None:
+                continue
+            if name not in dynamic:
+                entry['_cached_profile'] = _apply_map_entry(
+                    processed, key, entry, altitude_dimension=altitude_dimension)
+                continue
+            for dim, label in list(entry.get('select', {}).items()):
+                if dim in (channel_dimension, 'wavelength') and dim in subset.indexes:
+                    pos = subset.indexes[dim].get_loc(label)
+                    if isinstance(pos, (int, np.integer)):
+                        entry.setdefault('_positions', {})[dim] = int(pos)
+                        del entry['select'][dim]
+    # Avoid concurrent lazy NetCDF reads from notebook worker threads.
+    return subset.load(), compiled, tuple(k for k in subset.data_vars if k in dynamic)

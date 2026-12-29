@@ -113,10 +113,17 @@ def optical_products_to_dataset(products, *, metadata=None):
                 attrs['units'] = 'nm'
             elif key.endswith('_m'):
                 attrs['units'] = 'm'
-            elif key.endswith('_sr'):
+            elif key.endswith('_sr') or 'lidar_ratio_uncertainty_sr_' in key:
                 attrs['units'] = 'sr'
             elif 'depolarization' in key or 'ratio' in key:
                 attrs['units'] = '1'
+        if 'uncertainty' in path[-1] and np.issubdtype(data.dtype, np.floating):
+            for suffix, description in (
+                ('_statistical', 'Statistical standard deviation before ground sensitivity'),
+                ('_input', 'Propagated reported input uncertainty before ground sensitivity'),
+                ('_extrapolation', 'Assumed ground model sensitivity, coherent over altitude')):
+                if path[-1].endswith(suffix):
+                    attrs['uncertainty_component'] = description
         ds[name] = xr.DataArray(data, dims=dims, attrs=attrs)
         ds[name + '__present'] = ('wavelength', present)
         ds[name + '__present'].attrs['long_name'] = 'Original result contains ' + name

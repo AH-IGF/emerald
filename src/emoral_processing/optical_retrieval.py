@@ -12,6 +12,7 @@ the main workflow uses depolarization.particle_depolarization's stronger guards.
 """
 from enum import IntFlag
 
+from functools import lru_cache
 import numpy as np
 from scipy.integrate import cumulative_trapezoid
 
@@ -165,6 +166,81 @@ def _weighted_slope(x, y, y_uncertainty=None):
     return coefficients[1], slope_error
 
 
+@lru_cache(maxsize=64)
+def _window_bounds(grid, widths):
+    """Cache only grid geometry. Match the inclusive legacy test even at roundoff boundaries."""
+    z = np.frombuffer(grid, dtype=float)
+    radius = np.frombuffer(widths, dtype=float) / 2
+    left = np.searchsorted(z, z - radius)
+    right = np.searchsorted(z, z + radius, side="right")
+    for idx, step in ((left, -1), (right, 1)):
+        edge = idx if step < 0 else idx - 1
+        idx -= step * (np.abs(z[edge] - z) > radius)
+        outside = idx - 1 if step < 0 else idx
+        idx += step * ((outside >= 0) & (outside < z.size) &
+                       (np.abs(z[outside.clip(0, z.size-1)] - z) <= radius))
+    return left, right
+
+
+def _batch_slopes(x, y, error, left, right):
+    """Batch equal-size fits, retaining the centered weighted design and residual scale."""
+    slopes = np.full(left.size, np.nan)
+    errors = slopes.copy()
+    lengths = right - left
+    for length in np.unique(lengths[lengths >= 3]):
+        rows = np.flatnonzero(lengths == length)
+        chunk = max(1, 65536 // length)
+        for start in range(0, rows.size, chunk):
+            ids = rows[start:start+chunk]
+            take = left[ids, None] + np.arange(length)
+            xx, yy = x[take], y[take]
+            w = np.ones_like(xx) if error is None else 1. / error[take]**2
+            center = (w*xx).sum(axis=1) / w.sum(axis=1)
+            design = np.stack((np.ones_like(xx), xx-center[:, None]), axis=-1)
+            trans = design.swapaxes(1, 2)
+            try:
+                cov = np.linalg.inv(trans @ (w[..., None]*design))
+            except np.linalg.LinAlgError:
+                for i, indices in zip(ids, take):
+                    slopes[i], errors[i] = _weighted_slope(
+                        x[indices], y[indices], None if error is None else error[indices])
+                continue
+            coef = cov @ (trans @ (w*yy)[..., None])
+            residual = yy - (design @ coef)[..., 0]
+            scale = (w*residual**2).sum(axis=1)/(length-2)
+            slopes[ids] = coef[:, 1, 0]
+            errors[ids] = np.sqrt(np.maximum(cov[:, 1, 1]*scale, 0.))
+    return slopes, errors
+
+
+def _adaptive_batch(z, log_q, log_err, valid, floors, step, maximum, target):
+    good = valid & np.isfinite(log_q)
+    if log_err is not None:
+        good &= np.isfinite(log_err) & (log_err > 0)
+    # Map grid boundaries to the compact vector of usable observations.
+    offsets = np.r_[0, np.cumsum(good)]
+    counts = np.r_[0, np.cumsum(valid)]
+    x, y = z[good], log_q[good]
+    errors = None if log_err is None else log_err[good]
+    grid = z.astype(float, copy=False).tobytes()
+    width = floors.astype(float, copy=True)
+    slope, sigma, resolution = (np.full(z.shape, np.nan) for _ in range(3))
+    active = np.arange(z.size)
+    while active.size:
+        lo, hi = _window_bounds(grid, width.tobytes())
+        left, right = lo[active], hi[active]
+        fit, err = _batch_slopes(x, y, errors, offsets[left], offsets[right])
+        rel = np.abs(np.divide(err, fit, out=np.full_like(err, np.inf),
+                               where=np.isfinite(fit) & (fit != 0)))
+        last = width[active] >= maximum
+        accept = (counts[right]-counts[left] >= 3) & ((rel <= target) | last)
+        ids = active[accept]
+        slope[ids], sigma[ids], resolution[ids] = fit[accept], err[accept], width[ids]
+        active = active[~(accept | last)]
+        width = np.minimum(maximum, width + step)
+    return slope, sigma, resolution
+
+
 def adaptive_log_derivative(
     altitude_m,
     positive_quantity,
@@ -174,6 +250,7 @@ def adaptive_log_derivative(
     target_relative_uncertainty=0.20,
     valid_mask=None,
     minimum_window_profile_m=None,
+    optimized=False,
 ):
     """
     Estimate d/dz log(quantity) with centered local weighted fits.
@@ -206,6 +283,9 @@ def adaptive_log_derivative(
     if floors.shape != z.shape or not np.all(np.isfinite(floors)) or np.any(floors < base_window_m) or np.any(floors > maximum_window_m):
         raise ValueError('Minimum window profile must match altitude and lie between base and maximum widths')
 
+    if optimized:
+        return _adaptive_batch(z, log_quantity, log_error, valid, floors, step,
+                               maximum_window_m, target_relative_uncertainty)
     for index, center in enumerate(z):
         window = float(floors[index])
         while True:
@@ -243,6 +323,7 @@ def raman_particle_extinction(
     maximum_derivative_window_m=2_000.0,
     target_relative_uncertainty=0.20,
     minimum_window_profile_m=None,
+    optimized=False,
 ):
     """Retrieve particle extinction at the elastic wavelength from Raman RCS."""
     z = validate_altitude(altitude_m)
@@ -285,7 +366,7 @@ def raman_particle_extinction(
         maximum_window_m=maximum_derivative_window_m,
         target_relative_uncertainty=target_relative_uncertainty,
         valid_mask=valid,
-        minimum_window_profile_m=minimum_window_profile_m,
+        minimum_window_profile_m=minimum_window_profile_m, optimized=optimized,
     )
     wavelength_factor = 1.0 + (elastic_wavelength_nm / raman_wavelength_nm) ** angstrom_exponent
     extinction = (log_derivative - alpha_m0 - alpha_mr) / wavelength_factor
@@ -485,6 +566,23 @@ def particle_lidar_ratio(alpha_particle, beta_particle, minimum_backscatter=1e-1
     ratio = np.divide(alpha_p, beta_p, out=np.full(alpha_p.shape, np.nan), where=valid)
     return ratio, valid
 
+def extrapolate_ground_extinction(z, alpha, flags, search_max_m=1000., ground_m=0.):
+    """Extend the lowest good maximum down to ground, replacing finite bins too."""
+    if not np.isfinite(ground_m) or not np.isfinite(search_max_m) or search_max_m <= 0:
+        raise ValueError("Ground altitude must be finite and search height finite and positive")
+    result = np.array(alpha, dtype=float, copy=True)
+    mask = np.zeros_like(result, dtype=bool)
+    above = z >= ground_m
+    valid = above & np.isfinite(result)
+    source = valid & (z < ground_m + search_max_m) & (flags == QualityFlag.GOOD)
+    if source.any():
+        peak = result[source].max()
+        if peak >= 0:
+            mask = above & (z < z[source][np.argmax(result[source])]) & ((flags & int(QualityFlag.CLOUD)) == 0)
+            result[mask] = peak
+    return result, mask
+
+
 def retrieve_optical_products(
     *,
     altitude_m,
@@ -500,6 +598,7 @@ def retrieve_optical_products(
     volume_depolarization=None,
     molecular_depolarization=0.0037,
     config,
+    ground_shift=0., optimized=False,
 ):
     """Run the clean Raman optical-product retrieval in a fixed order."""
     z = validate_altitude(altitude_m)
@@ -528,7 +627,7 @@ def retrieve_optical_products(
         derivative_window_m=config.derivative_window_m,
         maximum_derivative_window_m=config.maximum_derivative_window_m,
         target_relative_uncertainty=config.target_relative_uncertainty,
-        minimum_window_profile_m=minimum_windows,
+        minimum_window_profile_m=minimum_windows, optimized=optimized,
     )
     reference_indices, reference_center_m = select_reference_window(
         z, elastic_rcs, beta_molecular_elastic, flags,
@@ -537,6 +636,30 @@ def retrieve_optical_products(
         window_m=config.reference_window_m,
         minimum_snr=config.minimum_snr,
     )
+    ground_mask = None
+    ground_sigma = None
+    if getattr(config, "extrapolat_alpha_ground", False):
+        alpha_p, ground_mask = extrapolate_ground_extinction(
+            z, alpha_p, flags, getattr(config, "alpha_ground_search_max_m", 1000.),
+            getattr(config, "alpha_ground_altitude_m", 0.))
+        # Extrapolated bins have no local derivative fit or resolution.
+        alpha_error = np.where(ground_mask, np.nan, alpha_error)
+        if ground_mask.any() and getattr(config, "propagate_alpha_ground_uncertainty", False):
+            fraction = config.alpha_ground_relative_uncertainty
+            if not np.isfinite(fraction) or not 0 <= fraction <= 1:
+                raise ValueError("Ground relative uncertainty must be in [0, 1]")
+            ground = getattr(config, "alpha_ground_altitude_m", 0.)
+            sources = ((z >= ground) & (z < ground + config.alpha_ground_search_max_m)
+                       & ~ground_mask & (flags == QualityFlag.GOOD) & np.isfinite(alpha_p))
+            peak = np.flatnonzero(sources)[np.argmax(alpha_p[sources])]
+            # One coherent model perturbation across the extrapolated layer.
+            ground_sigma = np.zeros_like(alpha_p)
+            ground_sigma[ground_mask] = (fraction * alpha_p[peak] *
+                (z[peak] - z[ground_mask]) / (z[peak] - ground))
+            alpha_p = alpha_p + ground_shift * ground_sigma
+            # The shared peak fit is the statistical fallback, not an independent draw per bin.
+            alpha_error[ground_mask] = alpha_error[peak]
+        effective_resolution = np.where(ground_mask, np.nan, effective_resolution)
     beta_p, beta_total = raman_particle_backscatter(
         altitude_m=z,
         elastic_rcs=elastic_rcs,
@@ -567,6 +690,11 @@ def retrieve_optical_products(
         "reference_particle_to_molecular_ratio": getattr(config, "reference_particle_to_molecular_ratio", 0.0),
         "lidar_ratio_valid": lidar_ratio_valid,
     }
+    if ground_mask is not None:
+        result["particle_extinction_ground_extrapolated"] = ground_mask
+        if ground_sigma is not None:
+            result["particle_extinction_uncertainty_m-1_extrapolation"] = ground_sigma
+            result["ground_relative_uncertainty_assumed"] = fraction
     if volume_depolarization is not None:
         delta_p, delta_valid = particle_depolarization_ratio(
             volume_depolarization, beta_p, beta_molecular_elastic, molecular_depolarization
@@ -609,7 +737,8 @@ def retrieve_selected_wavelengths(mapped_inputs_by_wavelength, configs, molecula
                                  *, calculate_particle_depolarization=True,
                                  min_particle_ratio=0.0, norm_volume=False,
                                  normalize_lvdr=False, normalization_window_m=500.,
-                                 normalization_min_valid_points=3):
+                                 normalization_min_valid_points=3, ground_shift=0.,
+                                 optimized=False, molecular_models=None):
     """Run the unchanged optical algorithms with matching wavelength settings.
 
     The dictionary keys are nominal wavelength labels; the editable config
@@ -626,9 +755,10 @@ def retrieve_selected_wavelengths(mapped_inputs_by_wavelength, configs, molecula
     for wavelength, inputs in mapped_inputs_by_wavelength.items():
         config = configs[wavelength]
         if wavelength == 1064:
-            products[wavelength] = retrieve_elastic_backscatter(inputs, config)
+            if not ground_shift:
+                products[wavelength] = retrieve_elastic_backscatter(inputs, config)
             continue
-        model = molecular_depolarization_gaussian(
+        model = molecular_models[wavelength] if molecular_models is not None else molecular_depolarization_gaussian(
             laser_wavelength_nm=config.elastic_wavelength_nm,
             **molecular_settings[wavelength])
         delta_m = np.asarray(model["molecular_depolarization"])
@@ -638,7 +768,7 @@ def retrieve_selected_wavelengths(mapped_inputs_by_wavelength, configs, molecula
         # package conversion exclusively in this wavelength-aware workflow.
         optical_inputs = dict(inputs, volume_depolarization=None)
         result = retrieve_optical_products(
-            **optical_inputs, config=config, molecular_depolarization=delta_m)
+            **optical_inputs, config=config, molecular_depolarization=delta_m, ground_shift=ground_shift, optimized=optimized)
         volume = inputs.get("volume_depolarization")
         if not calculate_particle_depolarization:
             result["particle_depolarization_status"] = "disabled"

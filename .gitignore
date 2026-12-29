@@ -27,4 +27,4 @@ runtime_runs/
 *.7z
 
 /apps/qck_maker.toml
-*.ipynb
+# *.ipynb
